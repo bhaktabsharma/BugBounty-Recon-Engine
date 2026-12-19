@@ -125,8 +125,8 @@ Each phase writes its own checkpoint file, so a scan interrupted at Phase 7 resu
 
 ```bash
 # 1. Clone the repo
-git clone https://github.com/<your-username>/bug-bounty-recon-engine.git
-cd bug-bounty-recon-engine
+git clone https://github.com/bhaktabsharma/BugBounty-Recon-Engine.git
+cd BugBounty-Recon-Engine
 
 # 2. Make the scripts executable
 chmod +x recon_engine.sh banner.sh _auth_helper.sh
