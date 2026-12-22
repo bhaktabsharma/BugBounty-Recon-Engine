@@ -2,7 +2,7 @@
 # =============================================================================
 # Enhanced Recon Engine
 # Full reconnaissance pipeline for bug bounty targets
-# Usage: ./recon_engine.sh <target> [--quick] [--resume]
+# Usage: ./recon_engine.sh <target> [--quick] [--resume] [--ai]
 # =============================================================================
 
 set -o pipefail
@@ -42,11 +42,14 @@ TARGETS
 OPTIONS
     --quick                 Faster scan with reduced coverage
     --resume                Resume interrupted multi-domain scan
+    --ai                    Add optional AI evidence triage/report phase
+    --output-dir DIR        Store this run's results in DIR
     -h | -help | --help     Show this help
 
 EXAMPLES
     ./recon_engine.sh example.com
     ./recon_engine.sh example.com --quick
+    ./recon_engine.sh example.com --ai
     ./recon_engine.sh targets.txt
     ./recon_engine.sh targets.txt --quick
     ./recon_engine.sh targets.txt --resume
@@ -85,12 +88,17 @@ EOF
         ;;
 esac
 
-TARGET="${1:?Usage: $0 <target> [--quick] [--resume]}"
+TARGET="${1:?Usage: $0 <target> [--quick] [--resume] [--ai]}"
 
 QUICK_MODE=""
 RESUME_MODE=0
+AI_MODE=0
+CLI_OUT_DIR=""
 
-for arg in "${@:2}"; do
+shift
+while [ "$#" -gt 0 ]; do
+    arg="$1"
+    shift
     case "$arg" in
         --quick)
             QUICK_MODE="--quick"
@@ -98,17 +106,43 @@ for arg in "${@:2}"; do
         --resume)
             RESUME_MODE=1
             ;;
+        --ai)
+            AI_MODE=1
+            ;;
+        --output-dir)
+            [ "$#" -gt 0 ] || { echo "[-] --output-dir requires a path" >&2; exit 2; }
+            CLI_OUT_DIR="$1"
+            shift
+            ;;
         *)
             echo "[-] Unknown option: $arg"
-            echo "Usage: $0 <target> [--quick] [--resume]"
+            echo "Usage: $0 <target> [--quick] [--resume] [--ai]"
             exit 1
             ;;
     esac
 done
 
+if [ "$AI_MODE" -eq 1 ]; then
+    if [ -z "${AI_PROVIDER:-}" ]; then
+        if [ -n "${OPENROUTER_API_KEY:-}" ]; then AI_PROVIDER="openrouter"
+        elif [ -n "${GEMINI_API_KEY:-}" ]; then AI_PROVIDER="gemini"
+        else AI_PROVIDER="openrouter"
+        fi
+    fi
+    case "$AI_PROVIDER" in openrouter|gemini) ;; *) echo "[-] AI_PROVIDER must be openrouter or gemini" >&2; exit 2 ;; esac
+    [ -n "${AI_MODEL:-}" ] || { echo "[-] --ai requires AI_MODEL to be set" >&2; exit 2; }
+    if [ "$AI_PROVIDER" = "openrouter" ] && [ -z "${OPENROUTER_API_KEY:-}" ]; then
+        echo "[-] --ai with OpenRouter requires OPENROUTER_API_KEY" >&2; exit 2
+    fi
+    if [ "$AI_PROVIDER" = "gemini" ] && [ -z "${GEMINI_API_KEY:-}" ]; then
+        echo "[-] --ai with Gemini requires GEMINI_API_KEY" >&2; exit 2
+    fi
+fi
+
 ORIGINAL_TARGET="$TARGET"
 
-BASE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+BASE_DIR="$SCRIPT_DIR"
 
 # Auth-aware hunting: load BBHUNT_AUTH_HEADERS / BBHUNT_SESSION_ID into
 # BB_AUTH_ARGS=(-H 'Name: val' ...). Empty session = no-op.
@@ -133,7 +167,11 @@ if [ -f "$TARGET" ] && [ -r "$TARGET" ]; then
     TARGET="${TARGET%.*}"
 fi
 
-RECON_DIR="${RECON_OUT_DIR:-$BASE_DIR/recon/$TARGET}"
+# Accept wildcard apexes as an apex input; discovered hosts remain scoped to it.
+case "$TARGET" in \*.*) TARGET="${TARGET#\*.}" ;; esac
+
+SAFE_TARGET="$(printf '%s' "$TARGET" | tr -c 'A-Za-z0-9._-' '_')"
+RECON_DIR="${CLI_OUT_DIR:-${RECON_OUT_DIR:-$BASE_DIR/recon/$SAFE_TARGET}}"
 THREADS="${BB_THREADS:-50}"
 RATE_LIMIT="${BB_RATE_LIMIT:-150}"  # requests per second
 
@@ -165,6 +203,29 @@ clear_phase_checkpoints() {
     rm -f "$PHASE_DIR"/phase_*.done
 }
 
+# Refuse to reuse checkpoints with changed inputs, quick/full mode, or auth
+# context. This prevents a quick anonymous run from masquerading as a full
+# authenticated run when the same output directory is resumed.
+RUN_MODE="full"
+[ "$QUICK_MODE" = "--quick" ] && RUN_MODE="quick"
+INPUT_FINGERPRINT="$TARGET"
+if [ "${TARGET_TYPE:-}" = "list" ] && [ -r "$LIST_FILE" ]; then
+    if command -v shasum >/dev/null 2>&1; then
+        INPUT_FINGERPRINT="$(shasum -a 256 "$LIST_FILE" | awk '{print $1}')"
+    elif command -v sha256sum >/dev/null 2>&1; then
+        INPUT_FINGERPRINT="$(sha256sum "$LIST_FILE" | awk '{print $1}')"
+    fi
+fi
+RUN_SIGNATURE="$RUN_MODE|$TARGET_TYPE|$INPUT_FINGERPRINT|${BB_AUTH_SESSION_ID:-anonymous}"
+if [ "$RESUME_MODE" -eq 1 ] && [ -s "$RESUME_DIR/signature" ]; then
+    if [ "$(cat "$RESUME_DIR/signature")" != "$RUN_SIGNATURE" ]; then
+        echo "[-] Resume settings do not match the saved run. Keep the original target list, mode and auth session, or start a fresh run without --resume." >&2
+        exit 2
+    fi
+elif [ "$RESUME_MODE" -eq 0 ]; then
+    printf '%s\n' "$RUN_SIGNATURE" > "$RESUME_DIR/signature"
+fi
+
 # ============================================================
 # Resume-safe interrupt handler
 # ============================================================
@@ -180,12 +241,16 @@ handle_interrupt() {
 
     log_info "Resume state saved."
     log_info "Completed phases:"
-    for _phase in 1 2 3 4 5 6 7 7.5 7.6 7.7 8 9 10; do
+    for _phase in 1 2 3 4 5 6 7 7.5 7.6 7.7 8 9 10 11; do
         if phase_done "$_phase"; then
             log_info "  Phase $_phase: complete"
         fi
     done
-    log_info "Run: $0 \"$ORIGINAL_TARGET\" --resume"
+    _resume_hint="$0 \"$ORIGINAL_TARGET\""
+    [ "$QUICK_MODE" = "--quick" ] && _resume_hint="$_resume_hint --quick"
+    [ "$AI_MODE" -eq 1 ] && _resume_hint="$_resume_hint --ai"
+    [ -n "$CLI_OUT_DIR" ] && _resume_hint="$_resume_hint --output-dir \"$CLI_OUT_DIR\""
+    log_info "Run: $_resume_hint --resume"
 
     exit 130
 }
@@ -234,8 +299,11 @@ if ! command -v timeout &>/dev/null; then
         timeout() { gtimeout "$@"; }
         export -f timeout
     else
-        timeout() { shift; "$@"; }
-        export -f timeout
+        if command -v perl >/dev/null 2>&1; then
+            timeout() { local _limit="$1"; shift; perl -e 'my $t=shift; alarm $t; exec @ARGV or die $!;' "$_limit" "$@"; }
+        else
+            timeout() { echo "timeout unavailable (install coreutils or perl)" >&2; return 125; }
+        fi
     fi
 fi
 
@@ -262,6 +330,26 @@ print("\n".join(hosts))
 PY
 }
 TARGET_TYPE="${TARGET_TYPE:-$(_detect_target_type "$TARGET")}"
+
+if [ "$TARGET_TYPE" != "list" ]; then
+    case "$TARGET_TYPE" in
+        domain)
+            if ! printf '%s\n' "$TARGET" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,63}$' || printf '%s' "$TARGET" | grep -q '\.\.'; then
+                echo "[-] Invalid domain target: $TARGET" >&2; exit 2
+            fi
+            ;;
+        ip)
+            if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import ipaddress,sys; ipaddress.ip_address(sys.argv[1])' "$TARGET" >/dev/null 2>&1; then
+                echo "[-] Invalid IP target or python3 unavailable: $TARGET" >&2; exit 2
+            fi
+            ;;
+        cidr)
+            if ! command -v python3 >/dev/null 2>&1 || ! python3 -c 'import ipaddress,sys; ipaddress.ip_network(sys.argv[1], strict=False)' "$TARGET" >/dev/null 2>&1; then
+                echo "[-] Invalid CIDR target or python3 unavailable: $TARGET" >&2; exit 2
+            fi
+            ;;
+    esac
+fi
 
 # For IP/CIDR: always scope-lock — no subdomain enum needed
 if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "cidr" ]; then
@@ -393,6 +481,9 @@ EOF
 # Phase 1: Subdomain Enumeration / Host Discovery
 # ============================================================
 log_info "Phase 1: Subdomain Enumeration"
+if [ "$RESUME_MODE" -eq 1 ] && phase_done 1; then
+    log_info "Phase 1 already completed — reusing saved subdomains"
+else
 
 # ------------------------------------------------------------
 # Domain-list target
@@ -426,7 +517,7 @@ if [ "$TARGET_TYPE" = "list" ]; then
         | tr '[:upper:]' '[:lower:]' \
         | sed 's/^\*\.//' \
         | sed 's/\.$//' \
-        | awk 'NF' \
+        | awk 'NF && $0 ~ /^[a-z0-9]([a-z0-9.-]*[a-z0-9])?\.[a-z]{2,63}$/ && $0 !~ /\.\./' \
         | sort -u \
         > "$DOMAIN_LIST"
 
@@ -630,7 +721,7 @@ elif [ "$TARGET_TYPE" = "cidr" ]; then
 
     if command -v nmap &>/dev/null; then
 
-        nmap -sn "$TARGET" -oG - 2>/dev/null |
+        timeout "${NMAP_TIMEOUT:-180}" nmap -sn "$TARGET" -oG - 2>/dev/null |
             awk '/Up$/{print $2}' |
             sort -u \
             > "$RECON_DIR/subdomains/all.txt" || true
@@ -796,6 +887,7 @@ fi
 
     mark_phase_done 1
     log_done "Phase 1 complete — checkpoint saved"
+fi
 
 # ============================================================
 # Phase 2: HTTP Probing
@@ -861,24 +953,67 @@ else
 NMAP_TARGETS="$RECON_DIR/ports/nmap_targets.txt"
 if [ "$TARGET_TYPE" = "ip" ] || [ "$TARGET_TYPE" = "cidr" ]; then
     echo "$TARGET" > "$NMAP_TARGETS"
-elif [ -s "$RECON_DIR/live/urls.txt" ]; then
-    sed -E 's|^https?://||; s|[/:].*||' "$RECON_DIR/live/urls.txt" | sort -u > "$NMAP_TARGETS"
+elif [ "$TARGET_TYPE" = "list" ]; then
+    cat "$RECON_DIR/subdomains/domains.txt" "$RECON_DIR/subdomains/all.txt" 2>/dev/null | sort -u > "$NMAP_TARGETS"
+elif [ -s "$RECON_DIR/subdomains/all.txt" ]; then
+    { printf '%s\n' "$TARGET"; cat "$RECON_DIR/subdomains/all.txt"; } | sort -u > "$NMAP_TARGETS"
 else
     : > "$NMAP_TARGETS"
 fi
 
 if command -v nmap &>/dev/null && [ -s "$NMAP_TARGETS" ]; then
+    PORT_PHASE_SUCCESS=1
     NMAP_HOST_COUNT=$(wc -l < "$NMAP_TARGETS" | tr -d ' ')
-    log_step "Running nmap (top 1000 ports) on $NMAP_HOST_COUNT host(s)..."
-    nmap -sV --top-ports 1000 -T4 --open -iL "$NMAP_TARGETS" \
-        -oN "$RECON_DIR/ports/nmap_results.txt" \
-        -oG "$RECON_DIR/ports/nmap_greppable.txt" 2>/dev/null || true
-    log_done "Nmap scan complete"
+    PORT_TIMEOUT="${RUSTSCAN_TIMEOUT:-180}"
+    NMAP_FALLBACK_TIMEOUT="${NMAP_TIMEOUT:-180}"
+    PORT_ULIMIT="${RUSTSCAN_ULIMIT:-5000}"
+    PORT_RANGE="${RUSTSCAN_PORT_RANGE:-1-65535}"
+    if command -v rustscan >/dev/null 2>&1; then
+        log_step "RustScan ($PORT_RANGE) + Nmap services on $NMAP_HOST_COUNT in-scope host(s)..."
+    else
+        log_step "RustScan unavailable; bounded Nmap top-1000 service scans on $NMAP_HOST_COUNT in-scope host(s)..."
+    fi
+    while IFS= read -r host; do
+        [ -n "$host" ] || continue
+        host_file="$(printf '%s' "$host" | tr -c 'A-Za-z0-9._-' '_')"
+        host_result="$RECON_DIR/ports/nmap_${host_file}.txt"
+        host_tmp="$host_result.tmp.$$"
+        if [ "$RESUME_MODE" -eq 1 ] && [ -s "$host_result" ]; then
+            continue
+        fi
+        [ "$RESUME_MODE" -eq 1 ] || rm -f "$host_result"
+        rm -f "$host_tmp"
+        if command -v rustscan >/dev/null 2>&1; then
+            timeout "$PORT_TIMEOUT" rustscan -a "$host" --ulimit "$PORT_ULIMIT" --range "$PORT_RANGE" -- -sV --version-light -oN "$host_tmp" >/dev/null 2>&1 || true
+        fi
+        if [ ! -s "$host_tmp" ]; then
+            rm -f "$host_tmp"
+            timeout "$NMAP_FALLBACK_TIMEOUT" nmap -sV --version-light --top-ports 1000 -T4 --open "$host" -oN "$host_tmp" >/dev/null 2>&1 || true
+        fi
+        if [ -s "$host_tmp" ]; then
+            mv -f "$host_tmp" "$host_result"
+        else
+            rm -f "$host_tmp"
+            PORT_PHASE_SUCCESS=0
+            log_warn "No completed port scan output for $host; it will be retried on --resume"
+        fi
+    done < "$NMAP_TARGETS"
 
-    # Extract open ports (macOS compatible - no grep -P)
-    grep "open" "$RECON_DIR/ports/nmap_greppable.txt" 2>/dev/null \
-        | sed -nE 's/.*[^0-9]([0-9]+)\/open.*/\1\/open/p' \
-        | sort -u > "$RECON_DIR/ports/open_ports.txt" 2>/dev/null || true
+    : > "$RECON_DIR/ports/nmap_results.txt.tmp.$$"
+    : > "$RECON_DIR/ports/nmap_greppable.txt.tmp.$$"
+    while IFS= read -r host; do
+        [ -n "$host" ] || continue
+        host_file="$(printf '%s' "$host" | tr -c 'A-Za-z0-9._-' '_')"
+        host_result="$RECON_DIR/ports/nmap_${host_file}.txt"
+        if [ -s "$host_result" ]; then
+            cat "$host_result" >> "$RECON_DIR/ports/nmap_results.txt.tmp.$$"
+            grep -E '^[0-9]+/(tcp|udp)[[:space:]]+open' "$host_result" | sed "s|^|$host |" >> "$RECON_DIR/ports/nmap_greppable.txt.tmp.$$" || true
+        fi
+    done < "$NMAP_TARGETS"
+    mv -f "$RECON_DIR/ports/nmap_results.txt.tmp.$$" "$RECON_DIR/ports/nmap_results.txt"
+    mv -f "$RECON_DIR/ports/nmap_greppable.txt.tmp.$$" "$RECON_DIR/ports/nmap_greppable.txt"
+    cp "$RECON_DIR/ports/nmap_greppable.txt" "$RECON_DIR/ports/open_ports.txt"
+    log_done "Port scan phase finished"
     log_done "Open ports: $(wc -l < "$RECON_DIR/ports/open_ports.txt" 2>/dev/null || echo 0)"
 else
     if ! command -v nmap &>/dev/null; then
@@ -888,7 +1023,7 @@ else
     fi
 fi
 
-if ! phase_done 3 && [ -f "$RECON_DIR/ports/nmap_results.txt" ]; then
+if ! phase_done 3 && [ "${PORT_PHASE_SUCCESS:-0}" -eq 1 ] && [ -s "$RECON_DIR/ports/nmap_results.txt" ]; then
     mark_phase_done 3
     log_done "Phase 3 complete — checkpoint saved"
 fi
@@ -914,7 +1049,7 @@ if command -v gau &>/dev/null; then
     log_done "gau: $(wc -l < "$RECON_DIR/urls/gau.txt" 2>/dev/null || echo 0) URLs"
 else
     log_warn "gau not installed — using wayback fallback"
-    curl -s "https://web.archive.org/cdx/search/cdx?url=*.$TARGET/*&output=text&fl=original&collapse=urlkey&limit=5000" \
+    curl -s --max-time 30 "https://web.archive.org/cdx/search/cdx?url=*.$TARGET/*&output=text&fl=original&collapse=urlkey&limit=5000" \
         > "$RECON_DIR/urls/wayback.txt" 2>/dev/null || true
     log_done "wayback: $(wc -l < "$RECON_DIR/urls/wayback.txt" 2>/dev/null || echo 0) URLs"
 fi
@@ -2035,6 +2170,27 @@ fi
 fi
 
 # ============================================================
+# Phase 11: Optional AI evidence triage (no active scanning)
+# ============================================================
+AI_PHASE_FAILED=0
+if [ "$AI_MODE" -eq 1 ]; then
+    echo ""
+    log_info "Phase 11: Optional AI Evidence Triage"
+    log_warn "Sending bounded, redacted recon summaries to $AI_PROVIDER; do not use if the program forbids external processing."
+    if python3 "$SCRIPT_DIR/ai_report.py" \
+        --recon-dir "$RECON_DIR" \
+        --target "$TARGET" \
+        --provider "$AI_PROVIDER" \
+        --model "$AI_MODEL"; then
+        mark_phase_done 11
+        log_done "Phase 11 complete — per-domain AI reports saved"
+    else
+        AI_PHASE_FAILED=1
+        log_warn "AI report phase failed; all non-AI recon results remain available. Use --resume --ai to retry."
+    fi
+fi
+
+# ============================================================
 # Summary
 # ============================================================
 echo ""
@@ -2066,7 +2222,13 @@ echo "  CI/CD findings:   $(find "$RECON_DIR/cicd" -name 'scan_results.txt' -exe
 echo "  Nuclei hits:       $(wc -l < "$RECON_DIR/nuclei/findings.jsonl" | tr -d ' ')"
 [ -f "$RECON_DIR/takeover_candidates.txt" ] && \
 echo "  Takeover candidates: $(wc -l < "$RECON_DIR/takeover_candidates.txt" | tr -d ' ')"
+[ -f "$RECON_DIR/ai/report.json" ] && \
+echo "  AI domain reports:  $(find "$RECON_DIR/ai/domains" -name '*.json' 2>/dev/null | wc -l | tr -d ' ')"
 
 echo ""
 echo "  Results: $RECON_DIR/"
 echo "============================================="
+
+if [ "$AI_PHASE_FAILED" -eq 1 ]; then
+    exit 2
+fi

@@ -52,7 +52,9 @@ _he3chan_visible_length() {
 # Print one correctly padded content row.
 _he3chan_line() {
     local text="$1"
-    local width=66
+    # Content width between the two inner border columns: 74-col frame minus
+    # the leading "  │  " and trailing "│" the row format already prints.
+    local width=68
     local visible_len
     local padding
 

@@ -12,6 +12,8 @@ Subdomain enumeration → HTTP probing → port scanning → URL/JS collection �
 [![PRs](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](#-contributing)
 [![Maintained](https://img.shields.io/badge/Maintained-yes-success.svg)](#)
 
+<img src="docs/screenshot-banner.png" alt="Bug Bounty Recon Engine startup banner" width="740">
+
 </div>
 
 ---
@@ -25,6 +27,7 @@ Subdomain enumeration → HTTP probing → port scanning → URL/JS collection �
 ## 📑 Table of Contents
 
 - [Overview](#-overview)
+- [Screenshot](#-screenshot)
 - [Features](#-features)
 - [The Pipeline](#-the-pipeline)
 - [Requirements](#-requirements)
@@ -32,10 +35,12 @@ Subdomain enumeration → HTTP probing → port scanning → URL/JS collection �
 - [Usage](#-usage)
 - [Target Formats](#-target-formats)
 - [Authenticated Scanning](#-authenticated-scanning)
+- [Optional AI Triage](#-optional-ai-triage)
 - [Environment Variables](#-environment-variables)
 - [Output Structure](#-output-structure)
 - [Resume & Checkpoints](#-resume--checkpoints)
 - [Companion Scripts](#-companion-scripts-not-included)
+- [Tests](#-tests)
 - [Contributing](#-contributing)
 - [License](#-license)
 
@@ -49,13 +54,28 @@ It's built as a single self-contained Bash script that wraps well-known industry
 
 ---
 
+## 📸 Screenshot
+
+A `--quick` scan of a single target. Missing optional tools are skipped with a warning instead of aborting the run, and every phase that finishes saves a checkpoint:
+
+```bash
+./recon_engine.sh example.com --quick
+```
+
+<img src="docs/screenshot.png" alt="Bug Bounty Recon Engine running a quick scan, showing the banner, each phase, and the run summary" width="740">
+
+---
+
 ## ✨ Features
 
-- 🔗 **10-phase pipeline** — from passive subdomain enum to a Nuclei vulnerability sweep
+- 🔗 **10 recon phases + optional AI phase** — from passive subdomain enum to Nuclei triage and a final AI report when requested
 - 💾 **Resumable checkpoints** — every phase is checkpointed; `--resume` skips what's already done
 - 🗂️ **Multi-target support** — single domain, single IP, CIDR range, or a newline-delimited target list
 - 🔐 **Authenticated recon** — inject session cookies/headers into every downstream tool call (`httpx`, `katana`, `nuclei`, `ffuf`) via env vars, never logged in plaintext
 - ⚡ **Quick mode** — a faster, lower-coverage pass for time-boxed recon
+- 🚀 **RustScan + Nmap** — bounded fast port discovery followed by Nmap service detection; Nmap-only fallback
+- 🎯 **Scope-aware outputs** — separate run folders for each target/list, with inputs and auth context checked before resume
+- 🧠 **Optional AI triage** — provider-backed, redacted post-scan summaries with separate domain reports; ordinary scans work without AI keys
 - 🧯 **Interrupt-safe** — `Ctrl+C` saves resume state instead of losing progress
 - 🌐 **Wildcard DNS detection** — pre-checks for wildcard zones before burning time brute-forcing dead subdomains
 - 🧩 **Graceful degradation** — missing optional tools (e.g. `amass`, `nmap`) are skipped with a warning, not a crash
@@ -70,7 +90,7 @@ It's built as a single self-contained Bash script that wraps well-known industry
 ```
  01  DISCOVER    Subdomain enumeration (subfinder, amass, DNS wildcard pre-check)
  02  PROBE       HTTP probing for live hosts (httpx)
- 03  ENUMERATE   Port scanning (nmap)
+ 03  ENUMERATE   Fast port discovery (rustscan when present) + Nmap service/version scan
  04  CRAWL       URL collection (gau, katana)
  05  ANALYZE     JS endpoint extraction
  06  DETECT      Directory fuzzing (ffuf) + config file exposure check
@@ -78,6 +98,7 @@ It's built as a single self-contained Bash script that wraps well-known industry
  08  CHECKPOINT  CI/CD workflow scan (auto-detected GitHub orgs)
  09  COMPLETE    Nuclei vulnerability sweep (severity-filtered)
  10             Subdomain takeover quick-check (CNAME fingerprinting)
+ 11  OPTIONAL    Evidence-grounded AI triage and per-domain reports (`--ai`)
 ```
 
 Each phase writes its own checkpoint file, so a scan interrupted at Phase 7 resumes there — it won't re-run subdomain enumeration from scratch.
@@ -91,7 +112,7 @@ Each phase writes its own checkpoint file, so a scan interrupted at Phase 7 resu
 | Requirement | Notes |
 |---|---|
 | Bash | 3.2+ (works on stock macOS Bash, no upgrade needed) |
-| Python 3 | Only needed for CIDR target expansion |
+| Python 3 | Target validation and CIDR target expansion |
 
 **External tools** — the engine detects each at runtime and **skips the phase gracefully** if a tool is missing, so nothing is strictly mandatory, but coverage drops without them:
 
@@ -102,6 +123,7 @@ Each phase writes its own checkpoint file, so a scan interrupted at Phase 7 resu
 | `dig` | DNS/CNAME resolution, wildcard check | 1, 10 | usually preinstalled (`dnsutils`/`bind-tools`) |
 | [`httpx`](https://github.com/projectdiscovery/httpx) (ProjectDiscovery) | Live host probing | 2 | `go install github.com/projectdiscovery/httpx/cmd/httpx@latest` |
 | [`nmap`](https://nmap.org/) | Port scanning | 3 | `apt install nmap` / `brew install nmap` |
+| [`rustscan`](https://github.com/RustScan/RustScan) | Fast TCP port discovery; Nmap handoff | 3 | `cargo install rustscan` or see project releases |
 | [`gau`](https://github.com/lc/gau) | Historical URL collection | 4 | `go install github.com/lc/gau/v2/cmd/gau@latest` |
 | [`katana`](https://github.com/projectdiscovery/katana) | Active web crawling | 4 | `go install github.com/projectdiscovery/katana/cmd/katana@latest` |
 | [`ffuf`](https://github.com/ffuf/ffuf) | Directory fuzzing | 6 | `go install github.com/ffuf/ffuf/v2@latest` |
@@ -168,15 +190,18 @@ TARGETS
 OPTIONS
     --quick                 Faster scan with reduced coverage
     --resume                Resume interrupted multi-domain scan
+    --ai                    Add optional AI evidence triage/report phase
     -h | -help | --help     Show this help
 
 EXAMPLES
     ./recon_engine.sh example.com
     ./recon_engine.sh example.com --quick
+    ./recon_engine.sh example.com --ai
     ./recon_engine.sh targets.txt
     ./recon_engine.sh targets.txt --quick
     ./recon_engine.sh targets.txt --resume
     ./recon_engine.sh targets.txt --quick --resume
+    ./recon_engine.sh targets.txt --quick --ai
     ./recon_engine.sh 192.168.1.10
     ./recon_engine.sh 192.168.1.0/24
 
@@ -215,17 +240,22 @@ NOTES
 
 # Fast, lower-coverage scan (fewer hosts fuzzed, tighter Nuclei severity/timeout)
 ./recon_engine.sh example.com --quick
+./recon_engine.sh example.com --ai
+./recon_engine.sh example.com --output-dir ./runs/example
 
 # Scan a list of authorized domains, one per line
 ./recon_engine.sh targets.txt
 
 # Resume an interrupted multi-domain scan
 ./recon_engine.sh targets.txt --resume
+./recon_engine.sh targets.txt --ai
 
 # Scan a single IP or a CIDR range (subdomain enum is skipped — scope-locked)
 ./recon_engine.sh 192.168.1.10
 ./recon_engine.sh 192.168.1.0/24
 ```
+
+`--output-dir DIR` selects an explicit output folder. By default, output is stored under this repository's `recon/<target>/` directory. Quote wildcard apex input so your shell does not expand it first: `./recon_engine.sh '*.example.com'` normalizes to `example.com` for scoped enumeration.
 
 ---
 
@@ -257,6 +287,30 @@ Authorization: Bearer eyJhbGciOi..."
 
 ---
 
+## 🧠 Optional AI Triage
+
+AI is **off by default**. Existing recon phases run without an AI provider or key. Add `--ai` to run Phase 11 after recon; it analyzes saved evidence and writes per-domain JSON and Markdown reports. This phase does not perform active scanning.
+
+Choose one provider and set its key plus a model ID supported by your account. Keep the key in your shell environment, not in the project or command line:
+
+```bash
+# OpenRouter
+read -s OPENROUTER_API_KEY
+export OPENROUTER_API_KEY AI_PROVIDER=openrouter AI_MODEL='your-provider-model-id'
+./recon_engine.sh targets.txt --ai
+
+# Or Gemini
+read -s GEMINI_API_KEY
+export GEMINI_API_KEY AI_PROVIDER=gemini AI_MODEL='your-gemini-model-id'
+./recon_engine.sh targets.txt --ai
+```
+
+If `AI_PROVIDER` is omitted, the engine selects OpenRouter when its key is set, otherwise Gemini when its key is set. `AI_MODEL` is required so you choose a model available to your account. OpenRouter uses its chat completions API and Gemini uses `generateContent`; both support JSON responses ([OpenRouter API](https://openrouter.ai/docs/quickstart), [Gemini API](https://ai.google.dev/gemini-api/docs/get-started)).
+
+The AI phase sends bounded summaries of hostnames, ports, URLs/endpoints, and selected Nuclei template metadata. It strips URL query values and redacts common token/secret patterns. It does not send auth headers or raw Nuclei finding lines. Review the provider and model's current data-retention terms before sending any program data; some bounty programs prohibit external processing. AI output is advisory, evidence-linked, and unverified.
+
+Reports are written under `ai/report.json` and `ai/domains/<domain>.json` / `.md`. Re-running the same evidence with the same provider/model reuses the saved report. If the API call fails, regular recon output remains available and the command exits with status 2; rerun with `--resume --ai` to retry.
+
 ## ⚙️ Environment Variables
 
 | Variable | Default | Purpose |
@@ -264,6 +318,16 @@ Authorization: Bearer eyJhbGciOi..."
 | `RECON_OUT_DIR` | `<repo>/recon/<target>` | Override where results are written |
 | `BB_THREADS` | `50` | Thread count passed to `ffuf` |
 | `BB_RATE_LIMIT` | `150` | Requests/sec passed to `ffuf` |
+| `RUSTSCAN_PORT_RANGE` | `1-65535` | TCP port range RustScan checks before Nmap service detection |
+| `RUSTSCAN_TIMEOUT` | `180` | Per-host RustScan/Nmap timeout in seconds |
+| `RUSTSCAN_ULIMIT` | `5000` | RustScan descriptor limit |
+| `NMAP_TIMEOUT` | `180` | Nmap-only fallback timeout in seconds |
+| `AI_PROVIDER` | inferred from available key | `openrouter` or `gemini`, used only with `--ai` |
+| `AI_MODEL` | *(required with `--ai`)* | Provider model ID |
+| `OPENROUTER_API_KEY` | *(unset)* | OpenRouter key; only read with `--ai` and OpenRouter selected |
+| `GEMINI_API_KEY` | *(unset)* | Gemini key; only read with `--ai` and Gemini selected |
+| `AI_MAX_INPUT_BYTES` | `100000` | Maximum redacted evidence payload sent to the model |
+| `AI_TIMEOUT_SECONDS` | `75` | AI request timeout |
 | `NUCLEI_TEMPLATES` | `~/payloads/nuclei-templates` | Path to Nuclei template directory |
 | `NUC_RATE_LIMIT` | `300` | Nuclei requests/sec |
 | `NUC_CONCURRENCY` | `50` | Nuclei concurrent templates |
@@ -285,8 +349,10 @@ recon/<target>/
 │   ├── urls.txt              # Live hosts (probed by httpx)
 │   └── httpx_full.txt        # Full httpx metadata
 ├── ports/
-│   ├── nmap_results.txt
-│   └── open_ports.txt
+│   ├── nmap_<host>.txt        # Per-host Nmap output, reused on resume
+│   ├── nmap_results.txt       # Aggregated Nmap output
+│   ├── nmap_greppable.txt     # Host-prefixed open service records
+│   └── open_ports.txt         # Same records in a compact review file
 ├── urls/
 │   ├── all.txt                # All collected URLs
 │   ├── with_params.txt        # Parameterized URLs
@@ -303,10 +369,14 @@ recon/<target>/
 │   ├── findings.jsonl          # All Nuclei findings
 │   ├── critical.jsonl / high.jsonl / medium.jsonl / low.jsonl / info.jsonl
 │   └── template-validation.log
+├── ai/
+│   ├── report.json              # Aggregate structured AI triage
+│   └── domains/                 # One JSON and Markdown report per domain
 ├── takeover_candidates.txt    # CNAME-based takeover candidates
 └── .resume/
     ├── phases/                 # Phase checkpoint markers
-    └── domains/                # Per-domain resume state
+    ├── domains/                # Per-domain resume state
+    └── signature               # Input/mode/auth guard
 ```
 
 A run summary (subdomain/URL/finding counts) prints at the end of every scan.
@@ -324,12 +394,15 @@ Every phase writes a checkpoint on success. If a scan is interrupted:
   ```
 - Completed phases are skipped; interrupted or failed phases are retried.
 - Phases that fail, error, or time out (e.g. a Nuclei timeout) **do not** save a checkpoint, so `--resume` will always retry them.
+- Resume verifies the target/list contents, quick/full mode and auth session identifier. If any differ, it stops with a clear message; run without `--resume` to start a new pass.
+- RustScan defaults to all TCP ports `1-65535`; set `RUSTSCAN_PORT_RANGE` to a smaller range when speed and scan load matter more. Nmap service detection runs after discovery; Nmap top-1000 is used when RustScan is unavailable or fails.
+- Port phase targets the apex domains and every discovered in-scope hostname, including hosts that did not respond to HTTP probing. Completed per-host Nmap files are reused if the overall phase is interrupted.
 
 ---
 
 ## 🧩 Companion Scripts (not included)
 
-This repo currently ships the core engine (`recon_engine.sh`, `banner.sh`, `_auth_helper.sh`). The engine optionally calls out to a few companion scripts if they're present alongside it — all fail gracefully (log a warning and skip) if absent:
+This repo currently ships the core engine (`recon_engine.sh`, `banner.sh`, `_auth_helper.sh`), the optional AI reporter (`ai_report.py`), and the offline tests under `tests/`. The engine optionally calls out to a few companion scripts if they're present alongside it — all fail gracefully (log a warning and skip) if absent:
 
 | Script | Referenced for |
 |---|---|
@@ -338,6 +411,20 @@ This repo currently ships the core engine (`recon_engine.sh`, `banner.sh`, `_aut
 | `tools/hunt.py` | Wordlist bootstrap (`--setup-wordlists`) |
 
 You can safely run the engine without these — the relevant phases just log a warning and continue.
+
+---
+
+## 🧪 Tests
+
+Both suites run offline — no real target is scanned and no AI provider is contacted:
+
+```bash
+# AI reporter unit tests (mocked provider responses)
+python3 tests/test_ai_report.py
+
+# Mocked quick-scan / resume smoke test (stub tools on PATH)
+bash tests/test_recon_smoke.sh
+```
 
 ---
 
