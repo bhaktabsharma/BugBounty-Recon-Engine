@@ -290,8 +290,9 @@ if command -v he3chan_banner >/dev/null 2>&1; then
     he3chan_banner "$TARGET" "$SCAN_MODE" "$SCAN_STATE" "$AUTH_STATE"
 fi
 
-# Prefer Go tools in ~/go/bin
-export PATH="$HOME/go/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+# Prefer Go/Homebrew tool dirs, but keep the caller's PATH ahead of the
+# generic system dirs so explicit PATH entries still win.
+export PATH="$HOME/go/bin:/opt/homebrew/bin:$PATH"
 
 # macOS compatibility: GNU timeout may not exist; use gtimeout or passthrough
 if ! command -v timeout &>/dev/null; then
